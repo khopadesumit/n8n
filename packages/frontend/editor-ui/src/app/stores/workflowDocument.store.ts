@@ -25,6 +25,8 @@ import { useWorkflowDocumentExpression } from './workflowDocument/useWorkflowDoc
 import { useWorkflowDocumentName } from './workflowDocument/useWorkflowDocumentName';
 import { useUIStore } from '@/app/stores/ui.store';
 import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
+import type { WorkflowObjectAccessors } from '../types';
+import type { IPinData } from 'n8n-workflow';
 
 export {
 	getPinDataSize,
@@ -220,4 +222,21 @@ export function disposeWorkflowDocumentStore(id: string) {
  */
 export function injectWorkflowDocumentStore() {
 	return inject(WorkflowDocumentStoreKey, null);
+}
+
+export function convertToWorkflowAccessors(
+	workflowDocumentStore: ReturnType<typeof useWorkflowDocumentStore>,
+): WorkflowObjectAccessors {
+	return {
+		id: workflowDocumentStore.workflowId,
+		connectionsBySourceNode: workflowDocumentStore.connectionsBySourceNode,
+		pinData: workflowDocumentStore.pinData as IPinData,
+		expression: workflowDocumentStore.getExpressionHandler(),
+		getNode: workflowDocumentStore.getNodeByName,
+		getParentNodes: workflowDocumentStore.getParentNodes,
+		getNodeConnectionIndexes: workflowDocumentStore.getNodeConnectionIndexes,
+		getParentMainInputNode: workflowDocumentStore.getParentMainInputNode,
+		getChildNodes: workflowDocumentStore.getChildNodes,
+		getParentNodesByDepth: workflowDocumentStore.getParentNodesByDepth,
+	};
 }
