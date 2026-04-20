@@ -69,9 +69,12 @@ export class AgentsService {
 		{ agent: agents.Agent; agentId: string; userId?: string }
 	>(30 * Time.minutes.toMilliseconds);
 
-	/** Cache key for draft/builder executions. */
-	private runtimeKey(agentId: string, userId?: string): string {
-		return userId ? `${agentId}:${userId}` : agentId;
+	/** Build a cache key that includes the user and platform so different contexts get isolated runtimes. */
+	private runtimeKey(agentId: string, userId?: string, integrationType?: string): string {
+		const parts = [agentId];
+		if (userId) parts.push(userId);
+		if (integrationType) parts.push(integrationType);
+		return parts.join(':');
 	}
 
 	/** Remove all cached draft runtimes for an agent (all users). */
@@ -355,11 +358,15 @@ export class AgentsService {
 	 * Workflow and node tools are resolved earlier via `makeToolResolver()` inside
 	 * `fromSchema()`, so this method only handles host-side singletons.
 	 */
-	private async injectRuntimeDependencies(agent: agents.Agent, agentId: string): Promise<void> {
+	private async injectRuntimeDependencies(
+		agent: agents.Agent,
+		agentId: string,
+		integrationType?: string,
+	): Promise<void> {
 		// Inject the rich_interaction tool for ad-hoc UI in chat integrations.
 		try {
 			const { createRichInteractionTool } = await import('./integrations/rich-interaction-tool');
-			agent.tool(createRichInteractionTool());
+			agent.tool(createRichInteractionTool(integrationType));
 		} catch (toolError) {
 			this.logger.warn('Failed to inject rich_interaction tool', {
 				agentId,
@@ -431,8 +438,9 @@ export class AgentsService {
 		userId: string,
 		projectId: string,
 		credentialProvider: CredentialProvider,
+		integrationType?: string,
 	): AsyncGenerator<StreamChunk> {
-		const key = this.runtimeKey(agentId, userId);
+		const key = this.runtimeKey(agentId, userId, integrationType);
 		let runtime = this.runtimes.get(key);
 		if (!runtime) {
 			// Scope the lookup to the project so an agent from a different project
@@ -444,6 +452,7 @@ export class AgentsService {
 				agentEntity,
 				credentialProvider,
 				userId,
+				integrationType,
 			);
 
 			// Cache the runtime for subsequent calls
@@ -468,6 +477,7 @@ export class AgentsService {
 		userId: string,
 		projectId: string,
 		credentialProvider: CredentialProvider,
+		integrationType?: string,
 	): AsyncGenerator<StreamChunk> {
 		const agentEntity = await this.agentRepository.findByIdAndProjectId(agentId, projectId);
 		if (!agentEntity) throw new NotFoundError(`Agent ${agentId} not found`);
@@ -477,16 +487,26 @@ export class AgentsService {
 			throw new NotFoundError(`Agent ${agentId} is not published`);
 		}
 
-		// Always reconstruct from the published snapshot — no caching.
-		// Integration traffic must always run the published version, never a cached draft.
-		const publishedAgentData = { ...agentEntity, schema: publishedSchema } as Agent;
-		const agentInstance = await this.reconstructFromConfig(
-			publishedAgentData,
-			credentialProvider,
-			userId,
-		);
+		// Reconstruct from the published snapshot and cache the runtime so that
+		// a follow-up `resumeForChat` (HITL button click) can find it via
+		// `findRuntimeForAgent`. Integration traffic only ever runs the published
+		// version — drafts stay in their own cache under different keys.
+		const key = this.runtimeKey(agentId, userId, integrationType);
+		let runtime = this.runtimes.get(key);
+		if (!runtime) {
+			const publishedAgentData = { ...agentEntity, schema: publishedSchema } as Agent;
+			const agentInstance = await this.reconstructFromConfig(
+				publishedAgentData,
+				credentialProvider,
+				userId,
+				integrationType,
+			);
+			this.runtimes.set(key, { agent: agentInstance, agentId, userId });
+			runtime = this.runtimes.get(key);
+			if (!runtime) throw new Error(`Agent ${agentId} failed to reconstruct`);
+		}
 
-		yield* this.streamChatResponse(agentInstance, agentId, message, threadId, userId);
+		yield* this.streamChatResponse(runtime.agent, agentId, message, threadId, userId);
 	}
 
 	/**
@@ -864,6 +884,7 @@ export class AgentsService {
 		agentEntity: Agent,
 		credentialProvider: CredentialProvider,
 		userId?: string,
+		integrationType?: string,
 	): Promise<agents.Agent> {
 		const config = agentEntity.schema;
 		if (!config) {
@@ -895,7 +916,7 @@ export class AgentsService {
 			memoryFactory: this.getMemoryFactory(),
 		});
 
-		await this.injectRuntimeDependencies(reconstructed, agentEntity.id);
+		await this.injectRuntimeDependencies(reconstructed, agentEntity.id, integrationType);
 
 		return reconstructed;
 	}
