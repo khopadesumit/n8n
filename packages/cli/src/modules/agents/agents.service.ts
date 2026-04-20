@@ -31,10 +31,11 @@ import { WorkflowRunner } from '@/workflow-runner';
 import { WorkflowFinderService } from '@/workflows/workflow-finder.service';
 
 import { AgentsCredentialProvider } from './adapters/agents-credential-provider';
+import { AgentsToolsService } from './agents-tools.service';
 import { Agent } from './entities/agent.entity';
 import { N8NCheckpointStorage } from './integrations/n8n-checkpoint-storage';
 import { N8nMemory } from './integrations/n8n-memory';
-import { AgentJsonConfigSchema } from './json-config/agent-json-config';
+import { AgentJsonConfigSchema, isNodeToolsEnabled } from './json-config/agent-json-config';
 import type {
 	AgentJsonConfig,
 	AgentJsonMemoryConfig,
@@ -111,6 +112,7 @@ export class AgentsService {
 		private readonly n8nCheckpointStorage: N8NCheckpointStorage,
 		private readonly secureRuntime: AgentSecureRuntime,
 		private readonly ephemeralNodeExecutor: EphemeralNodeExecutor,
+		private readonly agentsToolsService: AgentsToolsService,
 		private readonly n8nMemory: N8nMemory,
 		private readonly agentPublishedVersionRepository: AgentPublishedVersionRepository,
 	) {}
@@ -354,8 +356,17 @@ export class AgentsService {
 	 * Inject platform-level tools and storage into an agent instance.
 	 * Workflow and node tools are resolved earlier via `makeToolResolver()` inside
 	 * `fromSchema()`, so this method only handles host-side singletons.
+	 *
+	 * `nodeToolsEnabled` comes from the agent's `config.nodeTools.enabled` flag
+	 * (opt-in, defaults to false) — see {@link isNodeToolsEnabled}.
 	 */
-	private async injectRuntimeDependencies(agent: agents.Agent, agentId: string): Promise<void> {
+	private async injectRuntimeDependencies(
+		agent: agents.Agent,
+		agentId: string,
+		projectId: string,
+		credentialProvider: CredentialProvider,
+		nodeToolsEnabled: boolean,
+	): Promise<void> {
 		// Inject the rich_interaction tool for ad-hoc UI in chat integrations.
 		try {
 			const { createRichInteractionTool } = await import('./integrations/rich-interaction-tool');
@@ -367,10 +378,28 @@ export class AgentsService {
 			});
 		}
 
+		if (nodeToolsEnabled) {
+			this.attachNodeToolChain(agent, credentialProvider, projectId);
+		}
+
 		// Inject checkpoint storage
 		if (!agent.hasCheckpointStorage()) {
 			agent.checkpoint(this.n8nCheckpointStorage);
 		}
+	}
+
+	/**
+	 * Attaches the built-in node tool chain (search_nodes, get_node_types,
+	 * list_credentials, run_node_tool) so the agent can discover and execute
+	 * n8n nodes on demand. Sourced from {@link AgentsToolsService}, which in
+	 * turn delegates to `NodeCatalogService`.
+	 */
+	private attachNodeToolChain(
+		agent: agents.Agent,
+		credentialProvider: CredentialProvider,
+		projectId: string,
+	): void {
+		agent.tool(this.agentsToolsService.getRuntimeTools(credentialProvider, projectId));
 	}
 
 	/**
@@ -895,7 +924,13 @@ export class AgentsService {
 			memoryFactory: this.getMemoryFactory(),
 		});
 
-		await this.injectRuntimeDependencies(reconstructed, agentEntity.id);
+		await this.injectRuntimeDependencies(
+			reconstructed,
+			agentEntity.id,
+			agentEntity.projectId,
+			credentialProvider,
+			isNodeToolsEnabled(config.config),
+		);
 
 		return reconstructed;
 	}
